@@ -216,5 +216,19 @@ class RefreshTokenService:
         )
         return True
 
+    def revoke_all_for_user(self, db_session: DbSession, user_id: UUID) -> int:
+        """Revoke every refresh token for a user, unpairing all their SDK clients.
+
+        Revoking a single token cannot do this. Refresh tokens rotate on every
+        use, so whoever issued the original pairing no longer holds the token
+        that is currently live; only a sweep by user reaches it.
+
+        Returns:
+            The number of tokens revoked.
+        """
+        count = self.repo.revoke_all_for_user(db_session, user_id)
+        logger.info("Revoked all refresh tokens of user", user_id=str(user_id), revoked=count)
+        return count
+
 
 refresh_token_service = RefreshTokenService()
