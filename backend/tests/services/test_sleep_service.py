@@ -9,6 +9,8 @@ Apple Watch sleep data patterns:
 - Newer Apple Watch (watchOS 9+): "in_bed", "awake", "light", "deep", "rem" stages
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -786,6 +788,17 @@ class TestHandleSleepDataIntegration:
 
 class TestSDKSyncEndpointSleep:
     """Test the /sdk/users/{user_id}/sync endpoint with sleep payloads."""
+
+    @pytest.fixture(autouse=True)
+    def _sdk_auth_on_test_session(self, db: Session) -> Iterator[None]:
+        """An SDK token's pairings are looked up on a session of get_sdk_auth's own; route it onto the test's."""
+
+        @contextmanager
+        def session_local() -> Iterator[Session]:
+            yield db
+
+        with patch("app.utils.auth.SessionLocal", session_local):
+            yield
 
     def test_sync_endpoint_accepts_sleeping_stage(
         self,

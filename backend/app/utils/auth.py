@@ -11,6 +11,7 @@ from app.database import DbSession, SessionLocal
 from app.models import ApiKey, Developer
 from app.repositories.api_key_repository import ApiKeyRepository
 from app.repositories.developer_repository import DeveloperRepository
+from app.repositories.refresh_token_repository import refresh_token_repository
 from app.schemas.auth import SDKAuthContext
 from app.utils.connect_token import decode_connect_token
 from app.utils.security import hash_api_key
@@ -120,8 +121,19 @@ def _sdk_token_context(token: str | None) -> SDKAuthContext | None:
     return SDKAuthContext(auth_type="sdk_token", user_id=UUID(sub) if sub else None, app_id=payload.get("app_id"))
 
 
+def _refuse_revoked_pairings(db: Session, context: SDKAuthContext) -> None:
+    """Refuse an SDK token whose user has no pairing left.
+
+    Revoking every pairing (POST /users/{id}/tokens/revoke) stops the user's phones now,
+    not when their access tokens expire. A pairing is its refresh token.
+    """
+    if context.user_id and refresh_token_repository.all_revoked_for_user(db, context.user_id):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="SDK token revoked")
+
+
 def _get_sdk_auth(db: Session, token: str | None, x_open_wearables_api_key: str | None) -> SDKAuthContext:
     if context := _sdk_token_context(token):
+        _refuse_revoked_pairings(db, context)
         return context
 
     # Fall back to API key (backwards compatibility)
@@ -146,14 +158,11 @@ def get_sdk_auth(
     - API key (X-Open-Wearables-API-Key header)
 
     Returns SDKAuthContext with auth_type and relevant identifiers. Runs detached: an SDK
-    token needs no database, and the API key is validated on a session opened and closed
-    here, so the request holds no pooled connection afterwards.
+    token's pairing and the API key are checked on a session opened and closed here, so the
+    request holds no pooled connection afterwards.
     """
-    if context := _sdk_token_context(token):
-        return context
-
     with SessionLocal() as db:
-        return _get_sdk_auth(db, None, x_open_wearables_api_key)
+        return _get_sdk_auth(db, token, x_open_wearables_api_key)
 
 
 SDKAuthDep = Annotated[SDKAuthContext, Depends(get_sdk_auth)]
