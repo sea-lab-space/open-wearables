@@ -4,18 +4,21 @@ A malformed page must fail its own metric loudly instead of reading as an exhaus
 window, which is what let a failed fetch pass as "no data" (#1545).
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, create_autospec, patch
 from uuid import uuid4
 
 import pytest
 from sqlalchemy.orm import Session
 
+from app.repositories.data_point_series_repository import WriteCounts
 from app.repositories.user_connection_repository import UserConnectionRepository
-from app.schemas.providers.google import DataPointsPage
+from app.schemas.providers.google import DataPointsPage, DataTypeMetric
+from app.schemas.sync_status import SyncStatus
 from app.services.providers.google_health.data_247 import GoogleHealth247Data
 from app.services.providers.google_health.helpers import parse_page
 from app.services.providers.google_health.oauth import GoogleOAuth
+from app.services.providers.sync_247_result import Sync247Result
 
 USER_ID = uuid4()
 END = datetime(2026, 9, 3, tzinfo=timezone.utc)
@@ -143,3 +146,87 @@ class TestPerMetricTransactions:
         db.rollback.assert_called()
         # The loop kept going and committed the remaining types rather than aborting.
         assert db.commit.call_count > 1
+
+
+class TestSavedAWeekAtATime:
+    """A long window is fetched and saved a chunk at a time, so an error loses one chunk."""
+
+    def _run(
+        self, data_247: GoogleHealth247Data, db: MagicMock, failing_chunk: int | None = None
+    ) -> tuple[Sync247Result, list[tuple[datetime, datetime]]]:
+        windows: list[tuple[datetime, datetime]] = []
+
+        def fake_native(_db: object, _user: object, metric: DataTypeMetric, start: datetime, end: datetime) -> list:
+            if metric.data_type != "heart-rate":
+                return []
+            windows.append((start, end))
+            if len(windows) - 1 == failing_chunk:
+                raise RuntimeError("503 Service Unavailable")
+            return ["sample"]
+
+        with (
+            patch.object(data_247, "_native_samples", autospec=True, side_effect=fake_native),
+            patch(
+                "app.services.providers.google_health.data_247.make_authenticated_request",
+                autospec=True,
+                return_value={"dataPoints": []},
+            ),
+            patch(
+                "app.services.providers.google_health.data_247.timeseries_service.bulk_create_samples",
+                autospec=True,
+                side_effect=lambda _db, samples: WriteCounts(len(samples), 0),
+            ),
+            patch.object(data_247.sleep, "load_and_save", autospec=True, return_value=0),
+            patch.object(data_247.nutrition, "load_and_save", autospec=True, return_value=0),
+            patch.object(data_247.settings_repo, "get_data_granularity", autospec=True, return_value=None),
+            patch("app.services.providers.google_health.data_247.store_raw_payload", autospec=True),
+        ):
+            result = data_247.load_and_save_all(db, USER_ID, START, START + timedelta(days=17))
+        return result, windows
+
+    def test_a_long_window_is_fetched_in_consecutive_weeks(self, data_247: GoogleHealth247Data) -> None:
+        result, windows = self._run(data_247, MagicMock(spec=Session))
+
+        assert windows == [
+            (START, START + timedelta(days=7)),
+            (START + timedelta(days=7), START + timedelta(days=14)),
+            (START + timedelta(days=14), START + timedelta(days=17)),
+        ]
+        heart_rate = result.outcomes["heart-rate"]
+        assert heart_rate.counts is not None
+        assert heart_rate.counts.inserted == 3
+        assert heart_rate.status == SyncStatus.SUCCESS
+
+    def test_a_failed_week_keeps_the_others(self, data_247: GoogleHealth247Data) -> None:
+        db = MagicMock(spec=Session)
+
+        result, windows = self._run(data_247, db, failing_chunk=1)
+
+        assert len(windows) == 3  # the week after the failure was still fetched
+        heart_rate = result.outcomes["heart-rate"]
+        assert heart_rate.rows_written == 2
+        assert heart_rate.status == SyncStatus.PARTIAL
+
+    def test_a_short_window_is_one_fetch(self, data_247: GoogleHealth247Data) -> None:
+        windows: list[tuple[datetime, datetime]] = []
+
+        def fake_native(_db: object, _user: object, metric: DataTypeMetric, start: datetime, end: datetime) -> list:
+            if metric.data_type == "heart-rate":
+                windows.append((start, end))
+            return []
+
+        with (
+            patch.object(data_247, "_native_samples", autospec=True, side_effect=fake_native),
+            patch(
+                "app.services.providers.google_health.data_247.make_authenticated_request",
+                autospec=True,
+                return_value={"dataPoints": []},
+            ),
+            patch.object(data_247.sleep, "load_and_save", autospec=True, return_value=0),
+            patch.object(data_247.nutrition, "load_and_save", autospec=True, return_value=0),
+            patch.object(data_247.settings_repo, "get_data_granularity", autospec=True, return_value=None),
+            patch("app.services.providers.google_health.data_247.store_raw_payload", autospec=True),
+        ):
+            data_247.load_and_save_all(MagicMock(spec=Session), USER_ID, START, END)
+
+        assert windows == [(START, END)]

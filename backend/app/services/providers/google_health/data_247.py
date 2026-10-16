@@ -88,6 +88,10 @@ class GoogleHealth247Data(Base247DataTemplate):
     # rollUp enforces windowSize * pageSize <= the data type's max range; list default page.
     MAX_PAGE_SIZE = 10_000
     LIST_PAGE_SIZE = 1_000
+    # Each metric is fetched and saved this many days at a time, so an error loses one chunk
+    # rather than the whole window, and memory holds one chunk's points. Heart rate alone can
+    # be ~37k points a day, so a 90-day backfill held ~3M before it saved any.
+    SAVE_CHUNK_DAYS = 7
 
     def __init__(self, oauth: BaseOAuthTemplate, connection_repo: UserConnectionRepository, api_base_url: str):
         super().__init__(provider_name="google_health", api_base_url=api_base_url, oauth=oauth)
@@ -119,12 +123,15 @@ class GoogleHealth247Data(Base247DataTemplate):
         granularity_supported = granularity is DataGranularity.RAW
 
         if granularity_supported:
+            # An empty window is still one attempt, so every type has an outcome.
+            chunks = list(chunk_range(start_time, end_time, self.SAVE_CHUNK_DAYS)) or [(start_time, end_time)]
             for metric in METRICS:
-                if metric.use_list(granularity):
-                    build = partial(self._native_samples, db, user_id, metric, start_time, end_time)
-                else:
-                    build = partial(self._rollup_samples, db, user_id, metric, start_time, end_time, granularity)
-                self._store_samples(run, metric.data_type, build)
+                for chunk_start, chunk_end in chunks:
+                    if metric.use_list(granularity):
+                        build = partial(self._native_samples, db, user_id, metric, chunk_start, chunk_end)
+                    else:
+                        build = partial(self._rollup_samples, db, user_id, metric, chunk_start, chunk_end, granularity)
+                    self._store_samples(run, metric.data_type, build, accumulate=True)
 
         for derived in DERIVED_DAILY_METRICS:
             build = partial(self._derived_daily_samples, db, user_id, derived, start_time, end_time)
@@ -148,9 +155,21 @@ class GoogleHealth247Data(Base247DataTemplate):
             raise UnsupportedGranularityError(granularity)
         return run.result
 
-    def _store_samples(self, run: Sync247Run, name: str, build: Callable[[], list[TimeSeriesSampleCreate]]) -> None:
-        """Fetch and write one data type in a savepoint, so a failure rolls back only that type."""
-        with run.step(name, savepoint=True, commit=True, rollback_on_error=True, capture=True) as step:
+    def _store_samples(
+        self,
+        run: Sync247Run,
+        name: str,
+        build: Callable[[], list[TimeSeriesSampleCreate]],
+        accumulate: bool = False,
+    ) -> None:
+        """Fetch and write one data type in a savepoint, so a failure rolls back only that type.
+
+        ``accumulate`` is for a type saved a chunk of the window at a time: a failed chunk
+        rolls back alone, and the type keeps what its other chunks wrote.
+        """
+        with run.step(
+            name, savepoint=True, commit=True, rollback_on_error=True, capture=True, accumulate=accumulate
+        ) as step:
             samples = build()
             if samples:
                 step.record(timeseries_service.bulk_create_samples(run.db, samples))
