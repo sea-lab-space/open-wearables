@@ -1,8 +1,9 @@
-"""Activity-family metrics (steps, distance, calories, hydration).
+"""Activity-family metrics (steps, distance, calories).
 
 Value fields confirmed against the live API. Distance is reported in millimeters
 (scaled to meters). total-calories mixes active with basal and has no list form, so it is
-not ingested here; basal is derived from it in metrics/derived.py.
+not ingested here; basal is derived from it in metrics/derived.py. Water intake
+(hydration-log) is not read: it needs the nutrition scope, which SeaCollect does not ask for.
 """
 
 from decimal import Decimal
@@ -32,12 +33,5 @@ ACTIVITY_METRICS: tuple[DataTypeMetric, ...] = (
         SeriesType.active_energy,
         value_key="activeEnergyBurned",
         list_spec=ListSpec("kcal", TimeShape.INTERVAL),
-    ),
-    DataTypeMetric(
-        "hydration-log",
-        SeriesType.hydration,
-        value_key="hydrationLog",
-        rollup_spec=RollupSpec("amountConsumed", subfield="millilitersSum"),
-        list_spec=ListSpec("amountConsumed", TimeShape.INTERVAL, subfield="milliliters", session_interval=True),
     ),
 )

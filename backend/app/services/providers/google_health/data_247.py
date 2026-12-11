@@ -145,8 +145,7 @@ class GoogleHealth247Data(Base247DataTemplate):
         with run.step("sleep", commit=True, capture=True) as step:
             step.record(self.sleep.load_and_save(db, user_id, start_time, end_time))
 
-        with run.step("nutrition-log", savepoint=True, commit=True, rollback_on_error=True, capture=True) as step:
-            step.record(self.nutrition.load_and_save(db, user_id, start_time, end_time))
+        # nutrition-log is not read: it needs the nutrition scope, which SeaCollect does not ask for.
 
         # Every attempted data type failed (e.g. ACCOUNT_NOT_LINKED) — the caller marks
         # the sync FAILED off ``all_failed`` rather than treating it as an empty success.
