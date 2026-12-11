@@ -515,21 +515,12 @@ def _calculate_final_metrics(stages: list[SleepStateStage]) -> tuple[dict, list[
     }
 
     # Determine processing strategy based on what stage types are present:
-    # - Only in_bed (no sleeping/light/deep/rem): treat in_bed as sleeping (legacy devices)
     # - Detailed phases present (light/deep/rem): use only detailed + awake, drop sleeping wrapper
-    # - Only sleeping (no detailed): use sleeping + awake as-is
+    # - Otherwise: use sleeping + awake as-is. Only in_bed (no sleeping/light/deep/rem) is no
+    #   sleep: an iPhone with a sleep schedule writes in_bed for its bedtime window on its own.
     has_detailed = any(s.stage in ("light", "deep", "rem") for s in stages)
-    has_sleep_data = any(s.stage in ("sleeping", "light", "deep", "rem") for s in stages)
 
-    if not has_sleep_data:
-        processable = [
-            SleepStateStage(stage=SleepStageType.SLEEPING, start_time=s.start_time, end_time=s.end_time)
-            if s.stage == "in_bed"
-            else s
-            for s in stages
-            if s.stage != "unknown"
-        ]
-    elif has_detailed:
+    if has_detailed:
         processable = [s for s in stages if s.stage not in ("in_bed", "sleeping", "unknown")]
     else:
         processable = [s for s in stages if s.stage not in ("in_bed", "unknown")]
