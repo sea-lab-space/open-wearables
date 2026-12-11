@@ -11,7 +11,17 @@ from pytest_mock import MockerFixture
 from sqlalchemy import event as sa_event
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, HealthScore, SeriesAggregate, SeriesSample, SleepDetails, UserConnection
+from app.config import settings
+from app.models import (
+    DataSource,
+    HealthScore,
+    SeriesAggregate,
+    SeriesSample,
+    SleepDetails,
+    SyncRun,
+    User,
+    UserConnection,
+)
 from app.repositories.data_point_series_repository import WriteCounts
 from app.repositories.event_record_detail_repository import EventRecordDetailRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
@@ -19,7 +29,7 @@ from app.repositories.user_repository import UserRepository
 from app.schemas.enums import HealthScoreCategory
 from app.schemas.enums.series_types import SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import CalendarPeriod
-from app.schemas.sync_status import SyncScope, SyncSource
+from app.schemas.sync_status import SyncScope, SyncSource, SyncStatus
 from app.services.providers.garmin.data_247 import Garmin247Data
 from app.services.providers.garmin.handlers.wellness import process_wellness_items
 from app.services.providers.garmin.oauth import GarminOAuth
@@ -1326,7 +1336,9 @@ class TestWellnessPushRun:
         connection_repo.get_all_by_provider_user_id.return_value = [connection]
         written_under = []
         garmin_247 = create_autospec(Garmin247Data, instance=True)
-        garmin_247.process_items_batch.side_effect = lambda *_args: written_under.append(sync_run_var.get()) or 1
+        garmin_247.process_items_batch.side_effect = lambda *_args: (
+            written_under.append(sync_run_var.get()) or WriteCounts(1, 0)
+        )
 
         with patch("app.services.providers.garmin.handlers.wellness.emit_sync_completed", autospec=True) as completed:
             process_wellness_items(
@@ -1336,3 +1348,51 @@ class TestWellnessPushRun:
         assert written_under[0].run_id == completed.call_args.kwargs["run_id"]
         assert (written_under[0].source, written_under[0].scope) == (SyncSource.WEBHOOK, SyncScope.LIVE)
         assert sync_run_var.get() is None
+
+    @pytest.fixture
+    def user(self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, db: Session) -> User:
+        """A user connected to Garmin, on an instance that stores live runs."""
+        monkeypatch.setattr(settings, "persist_live_sync_runs", True)
+        session_local = mocker.patch("app.services.sync_status_service.SessionLocal", autospec=True)
+        session_local.return_value.__enter__.return_value = db
+        user = UserFactory()
+        UserConnectionFactory(user=user, provider="garmin", provider_user_id="g1")
+        return user
+
+    def _push(self, db: Session, item: dict[str, Any]) -> list[str]:
+        connection_repo = UserConnectionRepository()
+        garmin_247 = Garmin247Data(
+            provider_name="garmin",
+            api_base_url="https://apis.garmin.com",
+            oauth=GarminOAuth(
+                user_repo=create_autospec(UserRepository, instance=True),
+                connection_repo=connection_repo,
+                provider_name="garmin",
+                api_base_url="https://apis.garmin.com",
+            ),
+        )
+        errors: list[str] = []
+        process_wellness_items(
+            db, connection_repo, garmin_247, "stressDetails", [{"userId": "g1", **item}], errors, set(), "trace"
+        )
+        return errors
+
+    def test_push_stores_the_series_it_wrote(self, db: Session, user: User) -> None:
+        errors = self._push(
+            db, {"startTimeInSeconds": 1705276800, "timeOffsetStressLevelValues": {"0": 50, "3600": 46}}
+        )
+
+        assert errors == []
+        run = db.query(SyncRun).filter(SyncRun.user_id == user.id).one()
+        assert (run.provider, run.source, run.scope) == ("garmin", SyncSource.WEBHOOK, SyncScope.LIVE)
+        (stress,) = run.data_types
+        assert (stress.data_type, stress.kind, stress.native_type) == ("garmin_stress_level", "series", "stressDetails")
+        assert (stress.status, stress.items_inserted) == (SyncStatus.SUCCESS, 2)
+        midnight = datetime(2024, 1, 15, tzinfo=timezone.utc)
+        assert (stress.covered_start, stress.covered_end) == (midnight, midnight.replace(hour=1))
+
+    def test_push_that_writes_nothing_is_a_run_without_data_types(self, db: Session, user: User) -> None:
+        errors = self._push(db, {"startTimeInSeconds": 0})
+
+        assert errors == []
+        assert db.query(SyncRun).filter(SyncRun.user_id == user.id).one().data_types == []

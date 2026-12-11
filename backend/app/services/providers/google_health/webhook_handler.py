@@ -38,7 +38,9 @@ from app.config import settings
 from app.constants.celery_tasks import CeleryQueue, CeleryTask
 from app.database import DbSession
 from app.repositories import UserConnectionRepository
+from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.providers.google import GoogleWebhookNotification
+from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.google_health.data_247 import (
     GoogleHealth247Data,
     UnsupportedGranularityError,
@@ -46,6 +48,13 @@ from app.services.providers.google_health.data_247 import (
 from app.services.providers.google_health.workouts import GoogleHealthApiWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
+from app.services.sync_status_service import (
+    emit_sync_completed,
+    new_run_id,
+    series_outcomes,
+    try_record_data_types,
+)
+from app.utils.context import sync_run_context
 from app.utils.exceptions import REAUTH_REQUIRED, InvalidInputError, ReauthRequiredError
 from app.utils.structured_logging import get_logger
 
@@ -230,8 +239,24 @@ class GoogleWebhookHandler(BaseWebhookHandler):
             return {"status": "ignored", "reason": "no_interval", "user_id": str(user_id)}
 
         start, end = window
-        count = self._fetch_and_save(db, user_id, data.data_type, start, end)
+        run_id = new_run_id(prefix="google_webhook")
+        with sync_run_context(SyncRunContext(run_id=run_id, source=SyncSource.WEBHOOK, scope=SyncScope.LIVE)):
+            count = self._fetch_and_save(db, user_id, data.data_type, start, end)
         self.connection_repo.update_last_synced_at(db, connection)
+        emit_sync_completed(
+            user_id,
+            "google_health",
+            SyncSource.WEBHOOK,
+            run_id=run_id,
+            message=f"Google Health live data received: {data.data_type}",
+            items_processed=int(count),
+            metadata={"trace_id": trace_id, "data_type": data.data_type},
+            window_start=start,
+            window_end=end,
+        )
+        if isinstance(count, WriteCounts):
+            # After the completed event: a webhook run has no start event, so that is what stores the run.
+            try_record_data_types(run_id, series_outcomes(count, native_type=data.data_type), scope=SyncScope.LIVE)
 
         logger.info(
             "Google webhook notification processed",
@@ -262,7 +287,10 @@ class GoogleWebhookHandler(BaseWebhookHandler):
         start: datetime,
         end: datetime,
     ) -> int:
-        """Route a changed data type to its owning handler and return records saved."""
+        """Route a changed data type to its owning handler and return records saved.
+
+        A 24/7 metric's count is the WriteCounts of its write, which names the series types it wrote.
+        """
         if data_type == _EXERCISE_DATA_TYPE:
             return self.workouts.load_data(db, user_id, start_date=start, end_date=end)
         if data_type == _SLEEP_DATA_TYPE:
@@ -274,7 +302,7 @@ class GoogleWebhookHandler(BaseWebhookHandler):
             db.commit()
             return saved
         try:
-            return int(self.data_247.sync_data_type(db, user_id, data_type, start, end) or 0)
+            return self.data_247.sync_data_type(db, user_id, data_type, start, end) or 0
         except UnsupportedGranularityError as e:
             logger.error(
                 "Unsupported data granularity",
