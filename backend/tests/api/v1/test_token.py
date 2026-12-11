@@ -259,6 +259,43 @@ class TestRevokeRefreshToken:
         assert response.status_code == 404
 
 
+class TestRevokeUserTokens:
+    """Tests for POST /api/v1/users/{user_id}/tokens/revoke."""
+
+    def test_revokes_every_pairing_of_the_user(
+        self, client: TestClient, db: Session, api_v1_prefix: str, api_key_header: dict[str, str]
+    ) -> None:
+        user, other = UserFactory(), UserFactory()
+        tokens = [refresh_token_service.create_sdk_refresh_token(db, user.id, SDKTokenOrigin.ADMIN) for _ in range(2)]
+        kept = refresh_token_service.create_sdk_refresh_token(db, other.id, SDKTokenOrigin.ADMIN)
+
+        response = client.post(f"{api_v1_prefix}/users/{user.id}/tokens/revoke", headers=api_key_header)
+
+        assert response.status_code == 200
+        assert response.json() == {"revoked": 2}
+        for token in tokens:
+            refreshed = client.post(f"{api_v1_prefix}/token/refresh", json={"refresh_token": token})
+            assert refreshed.status_code == 401
+        assert client.post(f"{api_v1_prefix}/token/refresh", json={"refresh_token": kept}).status_code == 200
+
+    def test_a_user_with_no_pairing_is_not_an_error(
+        self, client: TestClient, db: Session, api_v1_prefix: str, api_key_header: dict[str, str]
+    ) -> None:
+        user = UserFactory()
+
+        response = client.post(f"{api_v1_prefix}/users/{user.id}/tokens/revoke", headers=api_key_header)
+
+        assert response.status_code == 200
+        assert response.json() == {"revoked": 0}
+
+    def test_needs_an_api_key(self, client: TestClient, db: Session, api_v1_prefix: str) -> None:
+        user = UserFactory()
+
+        response = client.post(f"{api_v1_prefix}/users/{user.id}/tokens/revoke")
+
+        assert response.status_code == 401
+
+
 class TestLoginReturnsRefreshToken:
     """Tests that login endpoint returns refresh token."""
 
