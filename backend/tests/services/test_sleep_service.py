@@ -346,8 +346,11 @@ class TestCalculateFinalMetrics:
         assert metrics["in_bed_seconds"] == 0
         assert cleaned == []
 
-    def test_only_in_bed_treated_as_sleeping(self) -> None:
-        """When only in_bed stages exist (no sleep phases), treat in_bed as sleeping."""
+    def test_only_in_bed_is_not_sleep(self) -> None:
+        """When only in_bed stages exist (no sleep phases), nothing counts as asleep.
+
+        An iPhone with a sleep schedule writes in_bed for its bedtime window on its own.
+        """
         stages = [
             SleepStateStage(
                 stage=SleepStageType.IN_BED,
@@ -358,16 +361,13 @@ class TestCalculateFinalMetrics:
 
         metrics, cleaned = _calculate_final_metrics(stages)
 
-        # in_bed should be converted to sleeping
-        assert metrics["sleeping_seconds"] == 7.5 * 3600
+        assert metrics["sleeping_seconds"] == 0
         assert metrics["deep_seconds"] == 0
         assert metrics["light_seconds"] == 0
         assert metrics["rem_seconds"] == 0
         # in_bed_seconds still calculated from original in_bed intervals
         assert metrics["in_bed_seconds"] == 7.5 * 3600
-        # Hypnogram should show sleeping, not in_bed
-        assert len(cleaned) == 1
-        assert cleaned[0].stage == SleepStageType.SLEEPING
+        assert cleaned == []
 
     def test_detailed_plus_sleeping_wrapper_excludes_sleeping(self) -> None:
         """When detailed phases + sleeping wrapper coexist, sleeping is dropped."""
@@ -599,10 +599,11 @@ class TestFinishSleepUnreportedStages:
             finish_sleep(db, str(uuid4()), state)
             return mock_event_service.create_detail.call_args[0][1]
 
-    def test_only_in_bed_leaves_all_stages_none(self, db: Session) -> None:
+    def test_only_in_bed_is_no_sleep_and_leaves_all_stages_none(self, db: Session) -> None:
         detail = self._finish(db, [_stage(SleepStageType.IN_BED, "2026-03-15T23:00:00Z", "2026-03-16T07:00:00Z")])
 
-        assert detail.sleep_total_duration_minutes == 480
+        assert detail.sleep_total_duration_minutes == 0
+        assert detail.sleep_time_in_bed_minutes == 480
         assert detail.sleep_deep_minutes is None
         assert detail.sleep_light_minutes is None
         assert detail.sleep_rem_minutes is None
@@ -1547,6 +1548,27 @@ class TestMergedNightBoundaries:
             (_dt("2026-03-22T19:00:00Z"), _dt("2026-03-22T19:30:00Z")),
             (_dt("2026-03-22T23:00:00Z"), _dt("2026-03-23T07:00:00Z")),
         ]
+
+    def test_in_bed_alone_is_a_session_with_no_sleep(self, mocker: MockerFixture, db: Session) -> None:
+        """An iPhone's bedtime window on its own is time in bed, not time asleep."""
+        mocker.patch("app.services.sdk.sleep_service.celery_app", autospec=True)
+        user = UserFactory()
+        iphone = {"name": "JAN", "device_type": "phone", "device_model": "iPhone16,2"}
+
+        handle_sleep_data(
+            db,
+            _sleep_request(("M12", "in_bed", "2026-03-22T22:30:00Z", "2026-03-23T06:30:00Z"), source=iphone),
+            str(user.id),
+        )
+
+        (session,) = _sleep_sessions(db, user)
+        assert (session.start_datetime, session.end_datetime) == (
+            _dt("2026-03-22T22:30:00Z"),
+            _dt("2026-03-23T06:30:00Z"),
+        )
+        assert session.sleep_detail.sleep_total_duration_minutes == 0
+        assert session.sleep_detail.sleep_time_in_bed_minutes == 8 * 60
+        assert session.sleep_detail.sleep_stages is None
 
     def test_stored_stage_wins_a_tie_with_a_new_one(self, mocker: MockerFixture, db: Session) -> None:
         """A merge resolves stages starting at the same time in favour of the stored night."""
