@@ -39,6 +39,7 @@ from app.extensions import events as extension_events
 from app.integrations import rollup_queue
 from app.integrations.redis_client import get_redis_client
 from app.models import SyncRun
+from app.repositories.data_point_series_repository import WriteCounts
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.sync_run_repository import HistoricalTypeRow, sync_run_repository
 from app.schemas.enums import EventCategory
@@ -200,6 +201,26 @@ def try_persist_run(event: SyncStatusEvent) -> None:
             user_id=str(event.user_id),
             error=str(exc),
         )
+
+
+def series_outcomes(counts: WriteCounts, *, native_type: str | None = None) -> list[DataTypeOutcome]:
+    """One outcome per series type a write reported, with the span it wrote.
+
+    native_type is the provider's own name for what was fetched: a pull's task, a webhook's data type.
+    """
+    return [
+        DataTypeOutcome(
+            data_type=series_type,
+            kind=DataTypeKind.SERIES,
+            native_type=native_type,
+            status=SyncStatus.SUCCESS if type_counts.inserted + type_counts.updated else SyncStatus.SKIPPED,
+            items_inserted=type_counts.inserted,
+            items_updated=type_counts.updated,
+            covered_start=type_counts.covered_start,
+            covered_end=type_counts.covered_end,
+        )
+        for series_type, type_counts in counts.by_type.items()
+    ]
 
 
 def try_record_data_types(run_key: str, outcomes: list[DataTypeOutcome], *, scope: SyncScope | str) -> None:

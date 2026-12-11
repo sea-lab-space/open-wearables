@@ -14,7 +14,12 @@ from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource, SyncStatus
 from app.services.providers.garmin.backfill_state import get_trace_id
 from app.services.providers.garmin.data_247 import Garmin247Data
-from app.services.sync_status_service import emit_sync_completed, new_run_id
+from app.services.sync_status_service import (
+    emit_sync_completed,
+    new_run_id,
+    series_outcomes,
+    try_record_data_types,
+)
 from app.utils.context import sync_run_context
 from app.utils.structured_logging import get_logger
 
@@ -122,6 +127,8 @@ def process_wellness_items(
                     "items": len(items),
                 },
             )
+            # After the completed event: a webhook run has no start event, so that is what stores the run.
+            try_record_data_types(run_id, series_outcomes(count, native_type=summary_type), scope=SyncScope.LIVE)
         except Exception as e:
             logger.error(
                 "Error processing wellness data",

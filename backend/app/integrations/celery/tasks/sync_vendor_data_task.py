@@ -37,6 +37,7 @@ from app.services.sync_status_service import (
     emit_sync_started,
     new_run_id,
     run_status_from,
+    series_outcomes,
     try_record_data_types,
 )
 from app.utils.config_utils import format_duration
@@ -68,19 +69,7 @@ def _task_outcomes(task: str, outcome: Sync247TaskOutcome) -> list[DataTypeOutco
     """
     counts = outcome.counts
     if not outcome.error_codes and counts is not None and counts.by_type:
-        return [
-            DataTypeOutcome(
-                data_type=series_type,
-                kind=DataTypeKind.SERIES,
-                native_type=task,
-                status=_written_status(type_counts.inserted + type_counts.updated),
-                items_inserted=type_counts.inserted,
-                items_updated=type_counts.updated,
-                covered_start=type_counts.covered_start,
-                covered_end=type_counts.covered_end,
-            )
-            for series_type, type_counts in counts.by_type.items()
-        ]
+        return series_outcomes(counts, native_type=task)
     return [
         DataTypeOutcome(
             data_type=task,
