@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 import app.integrations.celery.tasks.webhook_push_task as task
 from app.models import EventRecord
 from app.schemas.auth import ConnectionStatus
+from app.services.providers.api_client import MAX_RETRIES
 from app.services.providers.factory import ProviderFactory
 from app.utils.exceptions import ProviderError
 from tests.factories import DataSourceFactory, EventRecordFactory, UserConnectionFactory, UserFactory
@@ -199,8 +200,12 @@ class TestActivityDelete:
         self, respx_mock: respx.MockRouter, db: Session, activity: EventRecord, failure: httpx.Response | Exception
     ) -> None:
         # Called directly, Task.retry re-raises the error instead of scheduling a retry.
-        with pytest.raises(ProviderError) as exc_info:
-            _run_webhook(respx_mock, db, DELETE_EVENT, [failure])
+        # The client retries a 503 itself first, so every attempt gets the failure.
+        with (
+            patch("app.services.providers.api_client.time.sleep", autospec=True),
+            pytest.raises(ProviderError) as exc_info,
+        ):
+            _run_webhook(respx_mock, db, DELETE_EVENT, [failure] * (MAX_RETRIES + 1))
 
         assert exc_info.value.status_code >= 500
         assert _activity_exists(db, activity)
@@ -353,8 +358,12 @@ class TestDeauthorization:
     def test_api_failure_keeps_connection_and_retries(
         self, respx_mock: respx.MockRouter, db: Session, connection: Any, failure: httpx.Response | Exception
     ) -> None:
-        with pytest.raises(ProviderError) as exc_info:
-            _run_webhook(respx_mock, db, DEAUTH_EVENT, [failure])
+        # The client retries a 503 itself first, so every attempt gets the failure.
+        with (
+            patch("app.services.providers.api_client.time.sleep", autospec=True),
+            pytest.raises(ProviderError) as exc_info,
+        ):
+            _run_webhook(respx_mock, db, DEAUTH_EVENT, [failure] * (MAX_RETRIES + 1))
         db.refresh(connection)
 
         assert exc_info.value.status_code >= 500
